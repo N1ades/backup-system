@@ -5,7 +5,7 @@ use chrono_tz::Tz;
 // the timestamp, so names must not contain either. Kept deliberately simple:
 // a full slugify would be more robust but names here are folder/#directive
 // derived, not user free text.
-fn sanitize(part: &str) -> String {
+pub(crate) fn sanitize(part: &str) -> String {
     part.replace("__", "_")
         .replace("--", "-")
         .replace(['/', '\\', ' ', '.'], "-")
