@@ -159,30 +159,110 @@ async fn run_put(cfg: &Config, name: &str, ext: &str) -> Result<()> {
     apply_retention(cfg, &bucket).await
 }
 
-async fn apply_retention(cfg: &Config, bucket: &s3::bucket::Bucket) -> Result<()> {
+// Plan retention separately from S3 I/O so it can be tested with local fixtures.
+fn retention_candidates(cfg: &Config, objects: Vec<storage::RemoteObject>) -> Vec<String> {
     use std::collections::HashMap;
 
-    let objects = storage::list_all(bucket).await?;
-    let mut by_chain: HashMap<(String, Vec<String>), Vec<(String, String)>> = HashMap::new();
+    // Match the same normalized server identifier used when writing keys.
+    let server = naming::sanitize(&cfg.server_name);
+    let mut by_chain: HashMap<Vec<String>, Vec<(String, String)>> = HashMap::new();
     for obj in objects {
         if let Some(parsed) = naming::parse_archive_filename(&obj.key) {
+            if parsed.server != server {
+                continue;
+            }
             by_chain
-                .entry((parsed.server, parsed.chain))
+                .entry(parsed.chain)
                 .or_default()
                 .push((parsed.timestamp, obj.key));
         }
     }
 
-    for ((_, chain), mut group) in by_chain {
-        // timestamp format is fixed-width (YYYY-MM-DD-HHMM-TZ), so string
-        // order matches chronological order without needing to parse it.
+    let mut stale = Vec::new();
+    for (chain, mut group) in by_chain {
+        // Timestamp format is fixed-width; string order matches chronological order.
         group.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, stale_key) in group.into_iter().skip(cfg.keep_for(&chain)) {
-            storage::delete_object(bucket, &stale_key).await?;
-            eprintln!("removed old backup {}", stale_key);
+            stale.push(stale_key);
         }
     }
+    stale
+}
+
+async fn apply_retention(cfg: &Config, bucket: &s3::bucket::Bucket) -> Result<()> {
+    let objects = storage::list_all(bucket).await?;
+    for stale_key in retention_candidates(cfg, objects) {
+        storage::delete_object(bucket, &stale_key).await?;
+        eprintln!("removed old backup {}", stale_key);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    fn config(server: &str) -> Config {
+        Config {
+            backup_root: PathBuf::new(),
+            download_dir: PathBuf::new(),
+            server_name: server.to_string(),
+            timezone: chrono_tz::UTC,
+            s3_endpoint: String::new(),
+            s3_region: String::new(),
+            s3_bucket: String::new(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            s3_path_style: true,
+            max_file_size_mb: 10,
+            max_dir_file_count: 2000,
+            retention_keep: 1,
+            retention_keep_overrides: HashMap::from([("db".to_string(), 2)]),
+            telegram_bot_token: None,
+            telegram_chat_id: None,
+        }
+    }
+
+    fn objects(keys: &[&str]) -> Vec<storage::RemoteObject> {
+        keys.iter()
+            .map(|key| storage::RemoteObject {
+                key: key.to_string(),
+                size: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn retention_only_prunes_current_server() {
+        let cfg = config("server-a");
+        let keys = [
+            "server-a--2026-01-01-1200-UTC.zip",
+            "server-a--2026-01-02-1200-UTC.zip",
+            "server-b--2026-01-01-1200-UTC.zip",
+            "server-b--2026-01-02-1200-UTC.zip",
+            "server-a__db--2026-01-01-1200-UTC.dump",
+            "server-a__db--2026-01-02-1200-UTC.dump",
+            "server-a__db--2026-01-03-1200-UTC.dump",
+            "unrelated.txt",
+        ];
+        let mut stale = retention_candidates(&cfg, objects(&keys));
+        stale.sort();
+        assert_eq!(stale, vec![keys[0], keys[4]]);
+    }
+
+    #[test]
+    fn retention_matches_normalized_server_name() {
+        let cfg = config("server a");
+        let keys = [
+            "server-a--2026-01-01-1200-UTC.zip",
+            "server-a--2026-01-02-1200-UTC.zip",
+            "server-b--2026-01-01-1200-UTC.zip",
+            "server-b--2026-01-02-1200-UTC.zip",
+        ];
+        assert_eq!(retention_candidates(&cfg, objects(&keys)), vec![keys[0]]);
+    }
 }
 
 #[tokio::main]
