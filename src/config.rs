@@ -49,6 +49,12 @@ fn parse_overrides(raw: &str) -> Result<HashMap<String, usize>> {
         .collect()
 }
 
+fn parse_retention_keep(raw: &str) -> Result<usize> {
+    let keep: usize = raw.parse().context("invalid RETENTION_KEEP")?;
+    anyhow::ensure!(keep > 0, "RETENTION_KEEP must be positive");
+    Ok(keep)
+}
+
 impl Config {
     pub fn load() -> Result<Self> {
         let _ = dotenvy::dotenv();
@@ -72,7 +78,7 @@ impl Config {
 
             max_file_size_mb: env_var_or("MAX_FILE_SIZE_MB", "10").parse()?,
             max_dir_file_count: env_var_or("MAX_DIR_FILE_COUNT", "2000").parse()?,
-            retention_keep: env_var_or("RETENTION_KEEP", "10").parse()?,
+            retention_keep: parse_retention_keep(&env_var_or("RETENTION_KEEP", "10"))?,
             retention_keep_overrides: parse_overrides(&env_var_or("RETENTION_KEEP_OVERRIDES", ""))?,
 
             telegram_bot_token: std::env::var("TELEGRAM_BOT_TOKEN").ok(),
@@ -89,5 +95,18 @@ impl Config {
 
     pub fn max_file_size_bytes(&self) -> u64 {
         self.max_file_size_mb * 1024 * 1024
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_keep_must_be_positive() {
+        assert!(parse_retention_keep("0").is_err());
+        assert_eq!(parse_retention_keep("1").unwrap(), 1);
+        assert_eq!(parse_retention_keep("10").unwrap(), 10);
+        assert!(parse_retention_keep("invalid").is_err());
     }
 }
