@@ -10,6 +10,8 @@ chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dotenvy = "0.15"
+getrandom = "0.2"
+hex = "0.4"
 humansize = "2"
 ignore = "0.4"
 ratatui = "0.29"

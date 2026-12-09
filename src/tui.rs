@@ -4,11 +4,12 @@ use crate::storage;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use crossterm::event::{self, Event, KeyCode};
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use crossterm::{execute, ExecutableCommand};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
-use std::fs::File;
 use std::io::stdout;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -16,7 +17,9 @@ use std::time::Duration;
 struct Version {
     key: String,
     size: u64,
-    date: DateTime<Utc>,
+    date: Option<DateTime<Utc>>,
+    timestamp: String,
+    extension: String,
 }
 
 struct ModelNode {
@@ -38,14 +41,16 @@ fn build_tree(objects: Vec<storage::RemoteObject>, tz: chrono_tz::Tz) -> Vec<Mod
 
     for o in objects {
         if let Some(p) = parse_archive_filename(&o.key) {
-            let date = p.time(tz).unwrap_or_else(Utc::now); // fallback for an unexpected format
-            let mut chain = vec![p.server];
-            chain.extend(p.chain);
+            let date = p.time(tz);
+            let mut chain = vec![p.display_component(&p.server)];
+            chain.extend(p.chain.iter().map(|part| p.display_component(part)));
 
             groups.entry(chain).or_default().push(Version {
                 key: o.key,
                 size: o.size,
                 date,
+                timestamp: p.timestamp.clone(),
+                extension: p.display_component(&p.ext),
             });
         }
     }
@@ -53,7 +58,7 @@ fn build_tree(objects: Vec<storage::RemoteObject>, tz: chrono_tz::Tz) -> Vec<Mod
     groups
         .into_iter()
         .map(|(chain, mut versions)| {
-            versions.sort_by(|a, b| b.date.cmp(&a.date));
+            versions.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.key.cmp(&a.key)));
             ModelNode {
                 label: chain.last().cloned().unwrap_or_default(),
                 depth: chain.len().saturating_sub(1),
@@ -68,10 +73,16 @@ fn build_tree(objects: Vec<storage::RemoteObject>, tz: chrono_tz::Tz) -> Vec<Mod
 fn get_visible_rows(nodes: &[ModelNode]) -> Vec<RenderRow> {
     let mut rows = Vec::new();
     for (n_idx, node) in nodes.iter().enumerate() {
-        rows.push(RenderRow { node_idx: n_idx, version_idx: None });
+        rows.push(RenderRow {
+            node_idx: n_idx,
+            version_idx: None,
+        });
         if node.expanded {
             for v_idx in 0..node.versions.len() {
-                rows.push(RenderRow { node_idx: n_idx, version_idx: Some(v_idx) });
+                rows.push(RenderRow {
+                    node_idx: n_idx,
+                    version_idx: Some(v_idx),
+                });
             }
         }
     }
@@ -114,7 +125,7 @@ pub async fn run(cfg: &Config) -> Result<()> {
 
     loop {
         let visible_rows = get_visible_rows(&nodes);
-        
+
         terminal.draw(|f| {
             let area = f.area();
             let chunks = Layout::default()
@@ -130,10 +141,18 @@ pub async fn run(cfg: &Config) -> Result<()> {
                         let v = &node.versions[v_idx];
                         let indent = "  ".repeat(node.depth + 1);
                         let size = humansize::format_size(v.size, humansize::DECIMAL);
-                        let date_str = v.date.format("%Y-%m-%d %H:%M:%S").to_string();
-                        let ago = format_ago(v.date);
-                        ListItem::new(format!("{indent}└── {date_str} ({size}) {ago}"))
-                            .style(Style::default().fg(Color::DarkGray))
+                        let (date_str, ago) = match v.date {
+                            Some(date) => (
+                                date.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                                format_ago(date),
+                            ),
+                            None => (v.timestamp.clone(), String::from("(legacy zone unknown)")),
+                        };
+                        ListItem::new(format!(
+                            "{indent}└── {date_str} [{}] ({size}) {ago}",
+                            v.extension
+                        ))
+                        .style(Style::default().fg(Color::DarkGray))
                     } else {
                         let indent = "  ".repeat(node.depth);
                         let prefix = if node.expanded { "▼ " } else { "▶ " };
@@ -173,11 +192,19 @@ pub async fn run(cfg: &Config) -> Result<()> {
                                 let key_to_download = nodes[r.node_idx].versions[v_idx].key.clone();
                                 status = format!("downloading {key_to_download}…");
                                 terminal.draw(|f| {
-                                    let p = Paragraph::new(status.as_str()).block(Block::default().borders(Borders::ALL));
+                                    let p = Paragraph::new(status.as_str())
+                                        .block(Block::default().borders(Borders::ALL));
                                     f.render_widget(p, f.area());
                                 })?;
-                                
-                                match download_and_extract(cfg, &bucket, &key_to_download).await {
+
+                                match download_and_extract(
+                                    cfg,
+                                    &bucket,
+                                    &key_to_download,
+                                    nodes[r.node_idx].versions[v_idx].size,
+                                )
+                                .await
+                                {
                                     Ok(dest) => status = format!("saved to {}", dest.display()),
                                     Err(e) => status = format!("failed: {e}"),
                                 }
@@ -202,31 +229,10 @@ async fn download_and_extract(
     cfg: &Config,
     bucket: &s3::bucket::Bucket,
     key: &str,
+    expected_size: u64,
 ) -> Result<PathBuf> {
-    let parsed = parse_archive_filename(key)
-        .ok_or_else(|| anyhow::anyhow!("cannot parse archive name {key}"))?;
-    let mut dest = cfg.download_dir.clone();
-    dest.push(&parsed.server);
-    for part in &parsed.chain {
-        dest.push(part);
-    }
-    std::fs::create_dir_all(&dest)?;
-
-    let filename = std::path::Path::new(key)
-        .file_name()
-        .unwrap_or(std::ffi::OsStr::new(key));
-    if parsed.ext != "zip" {
-        // Streamed objects (database dumps, tars) are restored by their own tools.
-        let target = dest.join(filename);
-        storage::download_file(bucket, key, &target).await?;
-        return Ok(target);
-    }
-    let tmp_zip = std::env::temp_dir().join(filename);
-    storage::download_file(bucket, key, &tmp_zip).await?;
-
-    let mut archive = zip::ZipArchive::new(File::open(&tmp_zip)?)?;
-    archive.extract(&dest)?;
-    let _ = std::fs::remove_file(&tmp_zip);
-
-    Ok(dest)
+    crate::restore::restore_with(&cfg.download_dir, key, expected_size, |path| async move {
+        storage::download_file(bucket, key, &path).await
+    })
+    .await
 }

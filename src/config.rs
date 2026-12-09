@@ -42,7 +42,10 @@ fn parse_overrides(raw: &str) -> Result<HashMap<String, usize>> {
             let (chain, keep) = item
                 .split_once('=')
                 .with_context(|| format!("invalid RETENTION_KEEP_OVERRIDES entry {item}"))?;
-            let keep: usize = keep.trim().parse().with_context(|| format!("invalid keep count in {item}"))?;
+            let keep: usize = keep
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid keep count in {item}"))?;
             anyhow::ensure!(keep > 0, "keep count must be positive in {item}");
             Ok((chain.trim().to_string(), keep))
         })
@@ -56,6 +59,9 @@ impl Config {
         let timezone: Tz = env_var_or("TIMEZONE", "UTC")
             .parse()
             .map_err(|e| anyhow::anyhow!("invalid TIMEZONE: {e}"))?;
+
+        let retention_keep = env_var_or("RETENTION_KEEP", "10").parse()?;
+        anyhow::ensure!(retention_keep > 0, "RETENTION_KEEP must be positive");
 
         Ok(Config {
             backup_root: PathBuf::from(env_var_or("BACKUP_ROOT", "/srv")),
@@ -72,7 +78,7 @@ impl Config {
 
             max_file_size_mb: env_var_or("MAX_FILE_SIZE_MB", "10").parse()?,
             max_dir_file_count: env_var_or("MAX_DIR_FILE_COUNT", "2000").parse()?,
-            retention_keep: env_var_or("RETENTION_KEEP", "10").parse()?,
+            retention_keep,
             retention_keep_overrides: parse_overrides(&env_var_or("RETENTION_KEEP_OVERRIDES", ""))?,
 
             telegram_bot_token: std::env::var("TELEGRAM_BOT_TOKEN").ok(),

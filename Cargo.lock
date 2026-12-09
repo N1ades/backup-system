@@ -165,6 +165,8 @@ dependencies = [
  "clap",
  "crossterm",
  "dotenvy",
+ "getrandom",
+ "hex",
  "humansize",
  "ignore",
  "ratatui",
