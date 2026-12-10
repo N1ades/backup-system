@@ -15,6 +15,8 @@ env:
 
 jobs:
   test:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -23,6 +25,8 @@ jobs:
       - run: cargo test --locked
 
   image:
+    # A binary-only QA tag must not modify GHCR or latest.
+    if: ${{ !contains(github.ref_name, '-qa.') }}
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -51,7 +55,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-qa.')
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -64,3 +68,114 @@ jobs:
           gh release create "$GITHUB_REF_NAME" backup-system-x86_64-linux --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
+
+  qa_cli_build:
+    if: github.repository == 'N1ades/backup-system' && github.actor == github.repository_owner && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-qa.')
+    needs: test
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      archive: ${{ steps.proof.outputs.archive }}
+      archive_sha: ${{ steps.proof.outputs.archive_sha }}
+      manifest_sha: ${{ steps.proof.outputs.manifest_sha }}
+      sums_sha: ${{ steps.proof.outputs.sums_sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact supported Rust
+        run: rustup toolchain install 1.85.1 --profile minimal --no-self-update
+      - name: Validate packaging and compile locked Linux CLI
+        run: |
+          set -euo pipefail
+          (cd tools && python3 -B -m unittest test_package_cli.py -v)
+          cargo +1.85.1 build --release --locked
+          strip target/release/backup-system
+          cargo +1.85.1 metadata --locked --filter-platform x86_64-unknown-linux-gnu --format-version 1 > "$RUNNER_TEMP/backup-cli-metadata.json"
+      - name: Verify ELF, safe help and dependency notices
+        id: proof
+        run: |
+          set -euo pipefail
+          python3 -B tools/package_cli.py --source "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" \
+            --metadata "$RUNNER_TEMP/backup-cli-metadata.json" --binary target/release/backup-system \
+            --output "$RUNNER_TEMP/backup-cli-qa" > "$RUNNER_TEMP/backup-cli-proof.json"
+          jq -e '.dependencies > 0 and .entries > .dependencies and (.archive_sha|test("^[0-9a-f]{64}$"))' "$RUNNER_TEMP/backup-cli-proof.json" >/dev/null
+          for key in archive archive_sha manifest_sha sums_sha; do
+            printf '%s=%s\n' "$key" "$(jq -r --arg key "$key" '.[$key]' "$RUNNER_TEMP/backup-cli-proof.json")" >> "$GITHUB_OUTPUT"
+          done
+          jq '{dependencies,entries,archive,archive_sha}' "$RUNNER_TEMP/backup-cli-proof.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: backup-system-cli-qa
+          path: ${{ runner.temp }}/backup-cli-qa/*
+          if-no-files-found: error
+
+  qa_cli_publish:
+    if: github.repository == 'N1ades/backup-system' && github.actor == github.repository_owner && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-qa.')
+    needs: qa_cli_build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # No checkout or code execution in the write-capable publish job.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: backup-system-cli-qa
+          path: release-bundle
+      - name: Verify and publish exact QA tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ needs.qa_cli_build.outputs.archive }}
+          ARCHIVE_SHA: ${{ needs.qa_cli_build.outputs.archive_sha }}
+          MANIFEST_SHA: ${{ needs.qa_cli_build.outputs.manifest_sha }}
+          SUMS_SHA: ${{ needs.qa_cli_build.outputs.sums_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == 'N1ades/backup-system' ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-qa\.[0-9a-f]{12}$ ]]
+          [[ "$tag" == *".${GITHUB_SHA:0:12}" ]]
+          version="${tag#v}"; version="${version%%-qa.*}"
+          [[ "$ARCHIVE" == "backup-system-v$version-qa-${GITHUB_SHA:0:12}-x86_64-linux.tar.gz" ]]
+          for digest in "$ARCHIVE_SHA" "$MANIFEST_SHA" "$SUMS_SHA"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          done
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha') == "$GITHUB_SHA" ]]
+          cd release-bundle
+          check_files() {
+            [[ $(find . -mindepth 1 -maxdepth 1 -type f | wc -l) -eq 3 ]]
+            [[ $(find . -mindepth 1 -maxdepth 1 | wc -l) -eq 3 ]]
+            for f in "$ARCHIVE" manifest.json SHA256SUMS.txt; do [[ -f "$f" && ! -L "$f" ]]; done
+            printf '%s  %s\n%s  manifest.json\n%s  SHA256SUMS.txt\n' "$ARCHIVE_SHA" "$ARCHIVE" "$MANIFEST_SHA" "$SUMS_SHA" | sha256sum -c -
+          }
+          check_files
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$tag" --arg archive "$ARCHIVE" --arg archive_sha "$ARCHIVE_SHA" --arg version "$version" '
+            .repository=="N1ades/backup-system" and .source_commit==$sha and .tag==$tag and .archive==$archive and .archive_sha256==$archive_sha and
+            .product_version==$version and .channel=="qa" and .stable==false and .platform=="linux-x86_64" and (.toolchain|startswith("rustc 1.85.1 (4eb161250 ")) and
+            .dependency_count>0 and (.dependencies|length)==.dependency_count and ([.dependencies[]|select((.notices|length)==0)]|length)==0 and
+            .smoke.elf_x64 and .smoke.cli_help and (.smoke.backup_operation_executed==false)' manifest.json >/dev/null
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --latest=false \
+              --title "backup-system $version Linux x64 QA (${GITHUB_SHA:0:12})" \
+              --notes "QA candidate of exact $GITHUB_SHA, Rust 1.85.1 locked Linux x86_64 CLI. Tests, ELF architecture and isolated --help passed; no backup or production operation was executed. The archive contains third-party notices and exact corresponding source links. This release does not add a new source license. GHCR images/latest and master are unchanged." \
+              "$ARCHIVE" manifest.json SHA256SUMS.txt
+          fi
+          check_release() {
+            gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,tagName,assets |
+              jq -e --arg tag "$tag" --arg archive "$ARCHIVE" '(.tagName==$tag) and .isPrerelease and ([.assets[].name]|sort)==([$archive,"manifest.json","SHA256SUMS.txt"]|sort)'
+          }
+          check_release >/dev/null
+          roundtrip="$(mktemp -d)"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$roundtrip" --pattern '*'
+          (cd "$roundtrip" && check_files)
+          if [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" == true ]]; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          fi
+          check_release >/dev/null
+          [[ "$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" == false ]]
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.sha') == "$GITHUB_SHA" ]]
