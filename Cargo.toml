@@ -20,3 +20,10 @@ rust-s3 = { version = "0.35", default-features = false, features = ["tokio-rustl
 tokio = { version = "1", features = ["full"] }
 walkdir = "2"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+
+# Opt-in local build: cargo build --profile dev-lean
+[profile.dev-lean]
+inherits = "dev"
+debug = 0
+opt-level = 2
+strip = "symbols"
